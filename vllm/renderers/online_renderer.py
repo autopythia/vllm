@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import asyncio
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -101,10 +100,6 @@ def _extract_allowed_tools_from_mcp_requests(
             allowed_tools = None
         allowed_tools_map[tool.server_label] = allowed_tools
     return allowed_tools_map
-
-
-def _signature_error(message: str, index: int) -> VLLMValidationError:
-    return VLLMValidationError(message, parameter=f"messages[{index}].signature")
 
 
 def _reused_prompt_token_ids(
@@ -754,136 +749,6 @@ class OnlineRenderer:
             skip_mm_cache=skip_mm_cache,
         )
 
-    def signature_fingerprint(self, request: Any) -> bytes:
-        """Model, vocabulary and chat template that a signature is valid for.
-
-        The template is the one this request is rendered with: the request's,
-        the server's ``--chat-template``, or else the checkpoint's own.
-        """
-        from vllm.entrypoints.openai.chat_completion import signature as _sig
-
-        tokenizer = self.renderer.tokenizer
-        vocab_size = len(tokenizer) if tokenizer is not None else 0
-        template = getattr(request, "chat_template", None) or self.chat_template
-        template = self._signature_template(
-            template, bool(getattr(request, "tools", None))
-        )
-        return _sig.fingerprint(self.model_config.model, vocab_size, template)
-
-    def _signature_template(self, template: str | None, has_tools: bool) -> str | None:
-        """The template text the renderer resolves for these settings (cached)."""
-        cache: dict[tuple[str | None, bool], str | None]
-        cache = self.__dict__.setdefault("_signature_templates", {})
-        key = (template, has_tools)
-        if key not in cache:
-            resolved = template
-            try:
-                from vllm.renderers.hf import resolve_chat_template
-
-                # Only whether there are tools affects the resolution.
-                resolved = resolve_chat_template(
-                    self.renderer.get_tokenizer(),
-                    chat_template=template,
-                    tools=[{}] if has_tools else None,
-                    model_config=self.model_config,
-                ) or template
-            except Exception:
-                logger.debug("signature: chat template not resolved", exc_info=True)
-            if len(cache) >= 16:
-                cache.clear()
-            cache[key] = resolved
-        return cache[key]
-
-    async def _signature_replay_ids(
-        self,
-        request: Any,
-        messages: list[Any],
-        chat_params: ChatParams,
-        tok_params: TokenizeParams,
-    ) -> list[int] | None:
-        """Prompt ids for a request whose history holds a signed assistant message:
-        that message's transcript, then the template's rendering of the messages
-        after it. None if no assistant message carries a signature."""
-        from dataclasses import replace
-
-        from vllm.entrypoints.openai.chat_completion import signature as _sig
-
-        if not isinstance(request, ChatCompletionRequest):
-            return None
-        i = _sig.last_signed_assistant(messages)
-        if i is None:
-            return None
-        signature, tools = messages[i]["signature"], _sig.tools_of(request)
-        renderer = self.renderer
-
-        def check() -> tuple[bytes, bytes, list[int]]:
-            # Off the event loop: at ~870K tokens decoding and the digest take
-            # ~0.05 s, during which other requests' streams would stall.
-            fp, digest, transcript = _sig.decode(signature)
-            renderer.validate_token_ids(
-                transcript, parameter=f"messages[{i}].signature"
-            )
-            return fp, digest == _sig.inputs_digest(messages[:i], tools), transcript
-
-        try:
-            fp, digest_ok, transcript = await asyncio.to_thread(check)
-        except _sig.SignatureError as e:
-            raise _signature_error(f"Invalid signature: {e}.", i) from None
-        if fp != self.signature_fingerprint(request):
-            raise _signature_error(
-                "The signature was made for another model, tokenizer or chat template.", i
-            )
-        if not digest_ok:
-            raise _signature_error(
-                "The non-assistant messages or tools before the signed message differ "
-                "from those the signature was made for.",
-                i,
-            )
-        if has_non_text_content(messages):
-            raise _signature_error("Signatures support text-only conversations.", i)
-        # The signed message itself is replaced by its transcript; render it empty
-        # (keeping tool_calls, which later tool messages may refer to) and take the
-        # template's output after it. The earlier messages only decide where that
-        # output starts, so they are rendered as stand-ins first (tokenizing a long
-        # history twice took seconds); the full history only if the stand-ins'
-        # prefix check fails.
-        signed = {"role": "assistant", "content": ""}
-        if messages[i].get("tool_calls"):
-            signed["tool_calls"] = messages[i]["tool_calls"]
-        head_params = replace(
-            chat_params,
-            chat_template_kwargs={
-                **chat_params.chat_template_kwargs,
-                "add_generation_prompt": False,
-                "continue_final_message": False,
-            },
-        )
-        for history in (_sig.stand_in_history(messages[:i]), messages[:i]):
-            head = [*history, signed]
-            _, (head_input,) = await renderer.render_chat_async(
-                [head], head_params, tok_params
-            )
-            _, (full_input,) = await renderer.render_chat_async(
-                [[*head, *messages[i + 1 :]]], chat_params, tok_params
-            )
-            head_ids = head_input["prompt_token_ids"]
-            full_ids = full_input["prompt_token_ids"]
-            if full_ids[: len(head_ids)] == head_ids:
-                break
-            logger.debug("Signature replay: the stand-in history did not cut cleanly.")
-        else:
-            raise _signature_error(
-                "Cannot replay: the chat template renders the messages up to the "
-                "signed one differently once later messages follow.",
-                i,
-            )
-        logger.debug(
-            "Replaying a %d-token signed transcript plus %d rendered tokens.",
-            len(transcript),
-            len(full_ids) - len(head_ids),
-        )
-        return [*transcript, *full_ids[len(head_ids) :]]
-
     async def preprocess_chat(
         self,
         request: Any,
@@ -925,14 +790,12 @@ class OnlineRenderer:
             default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 
-        reuse_ids = await self._signature_replay_ids(
-            request, messages, chat_params, tok_params
-        ) or _reused_prompt_token_ids(request, renderer, messages)
+        reuse_ids = _reused_prompt_token_ids(request, renderer, messages)
         if reuse_ids:
-            # Decode-side token reuse (or a signed transcript): feed the ids
-            # straight to the engine, skipping templating and tokenization.
-            # ``messages`` are not tokenized, so conversation is empty. The
-            # adjust_request tail below still runs.
+            # Decode-side token reuse: feed the forwarded ids straight to the
+            # engine, skipping templating and tokenization. ``messages`` are not
+            # tokenized, so conversation is empty. The adjust_request tail below
+            # still runs.
             conversation: list[ConversationMessage] = []
             engine_input = tokens_input(
                 reuse_ids, cache_salt=getattr(request, "cache_salt", None)
