@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The previous tokens in a chat request (``prompt_token_ids`` and ``token_ids``):
+the prompt that ``token_ids.splice`` builds from them, its checks, and the counts
+of the generation prompt and the stop.
+
+Templates are rendered with jinja2 as ``apply_chat_template`` does, and a
+stand-in tokenizer gives each special token and each other character an id of
+its own, so that the parts' boundaries show."""
+
+import asyncio
+import json
+import re
+
+import pytest
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+from vllm.entrypoints.openai.chat_completion.token_ids import (
+    TokenIdsError,
+    count_generation_prompt,
+    count_stop_tokens,
+    splice,
+)
+
+SPECIAL = [
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+    "[gMASK]",
+]
+CALLS = (
+    "{% for tc in m.tool_calls or [] %}"
+    "<tool_call>{{ tc.function.name }}</tool_call>{% endfor %}"
+)
+
+# ChatML: a message ends with <|im_end|> and a newline, which the model samples
+# as its stop (<|im_end|>) without the newline.
+CHATML = (
+    "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+    "{% if m.content %}{{ m.content }}{% endif %}" + CALLS + "<|im_end|>\n{% endfor %}"
+    "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+)
+# GLM-like: no closing; the next role tag ends a message, and the model samples
+# it as its stop.
+GLM = (
+    "[gMASK]{% for m in messages %}"
+    "{% if m.role == 'tool' %}<|observation|>{{ m.content }}"
+    "{% else %}<|{{ m.role }}|>"
+    "{% if m.role == 'assistant' %}"
+    "<think>{{ m.reasoning_content or '' }}</think>{% endif %}"
+    "{{ m.content or '' }}" + CALLS + "{% endif %}{% endfor %}"
+    "{% if add_generation_prompt %}<|assistant|><think>{% endif %}"
+)
+
+
+def _environment():
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    env.filters["tojson"] = lambda value, ensure_ascii=False: json.dumps(value)
+    return env
+
+
+_PATTERN = re.compile("|".join(re.escape(token) for token in SPECIAL))
+
+
+def _encode(text):
+    ids, position = [], 0
+    for match in _PATTERN.finditer(text):
+        ids.extend(1000 + ord(char) for char in text[position:match.start()])
+        ids.append(SPECIAL.index(match.group()))
+        position = match.end()
+    ids.extend(1000 + ord(char) for char in text[position:])
+    return ids
+
+
+def _decode(ids):
+    return "".join(SPECIAL[i] if i < 1000 else chr(i - 1000) for i in ids)
+
+
+def _tools(source, **options):
+    template = _environment().from_string(source)
+
+    async def render(messages, add_generation_prompt):
+        return template.render(
+            messages=messages, add_generation_prompt=add_generation_prompt, **options
+        )
+
+    async def tokenize(text):
+        return _encode(text)
+
+    return render, tokenize
+
+
+def _call(number):
+    return {"id": f"call_{number}", "type": "function",
+            "function": {"name": "run", "arguments": "{}"}}
+
+
+MESSAGES = [
+    {"role": "system", "content": "You are an agent."},
+    {"role": "user", "content": "Fix it."},
+    {"role": "assistant", "content": "", "reasoning_content": "Run it.",
+     "tool_calls": [_call(1)]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "1 failed"},
+]
+
+
+def _splice(source, prompt, sample, messages=MESSAGES, stops=(), **options):
+    render, tokenize = _tools(source, **options)
+    return asyncio.run(
+        splice(
+            messages,
+            prompt,
+            sample,
+            render=render,
+            tokenize=tokenize,
+            stop_token_ids=set(stops),
+            add_generation_prompt=True,
+        )
+    )
+
+
+def _previous(source):
+    """Request 1's prompt, rendered as usual, and the sample after it."""
+    render, _ = _tools(source)
+    prompt = _encode(asyncio.run(render(MESSAGES[:2], True)))
+    return prompt
+
+
+def test_chatml_ends_the_sample_with_the_templates_closing():
+    prompt = _previous(CHATML)
+    sample = [*_encode("<tool_call>run</tool_call>"), SPECIAL.index("<|im_end|>")]
+    result = _splice(CHATML, prompt, sample, stops=[SPECIAL.index("<|im_end|>")])
+    assert result.kept == len(prompt) + len(sample) - 1
+    assert result.prompt_token_ids[: result.kept] == prompt + sample[:-1]
+    assert _decode(result.prompt_token_ids[result.kept:]) == (
+        "<|im_end|>\n<|im_start|>tool\n1 failed<|im_end|>\n<|im_start|>assistant\n")
+    generation = _encode("<|im_start|>assistant\n")
+    assert result.num_generation_prompt_tokens == len(generation)
+
+
+def test_glm_replaces_the_sampled_role_tag_with_the_templates():
+    prompt = _previous(GLM)
+    observation = SPECIAL.index("<|observation|>")
+    sample = [*_encode("Run it.</think><tool_call>run</tool_call>"), observation]
+    result = _splice(GLM, prompt, sample, stops=[observation])
+    assert result.kept == len(prompt) + len(sample) - 1
+    assert _decode(result.prompt_token_ids[result.kept:]) == (
+        "<|observation|>1 failed<|assistant|><think>")
+    # The template renders the sample as it was sampled: the whole render.
+    render, _ = _tools(GLM)
+    assert result.prompt_token_ids == _encode(asyncio.run(render(MESSAGES, True)))
+    assert result.num_generation_prompt_tokens == len(_encode("<|assistant|><think>"))
+
+
+def test_a_sample_without_a_stop_keeps_every_id():
+    prompt = _previous(GLM)
+    sample = _encode("Run it.</think><tool_call>run</tool_call>")  # cut off by length
+    result = _splice(GLM, prompt, sample, stops=[SPECIAL.index("<|observation|>")])
+    assert result.kept == len(prompt) + len(sample)
+
+
+def test_ids_that_cant_stand_for_the_messages_are_refused():
+    prompt = _previous(GLM)
+    sample = [*_encode("ok"), SPECIAL.index("<|observation|>")]
+    cases = [
+        ("need an assistant message", dict(messages=MESSAGES[:2])),
+        ("no message follows it", dict(messages=MESSAGES[:3])),
+        ("another conversation", dict(messages=[
+            {"role": "system", "content": "Another agent."}, *MESSAGES[1:]])),
+        ("generation prompt", dict(prompt=prompt[:-1])),
+        ("non-empty list", dict(prompt=[])),
+        ("non-negative", dict(sample=[-1])),
+    ]
+    for expected, change in cases:
+        arguments = dict(prompt=prompt, sample=sample, messages=MESSAGES)
+        arguments.update(change)
+        with pytest.raises(TokenIdsError, match=expected):
+            _splice(GLM, **arguments)
+
+
+def test_a_template_that_renders_earlier_messages_otherwise_is_refused():
+    # The first message renders otherwise once a tool result follows.
+    shifting = (
+        "{% for m in messages %}{{ m.role }}"
+        "{% if messages[-1].role == 'tool' %}!{% endif %};{% endfor %}"
+    )
+    with pytest.raises(TokenIdsError, match="render otherwise"):
+        _splice(shifting, _encode("system;user;"), [7], MESSAGES)
+
+
+def test_the_generation_prompt_of_a_prompt_rendered_as_usual():
+    render, tokenize = _tools(GLM)
+    whole = _encode(asyncio.run(render(MESSAGES, True)))
+
+    def count(ids, add_generation_prompt=True):
+        return asyncio.run(
+            count_generation_prompt(
+                ids,
+                render=render,
+                tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt,
+            )
+        )
+
+    assert count(whole) == len(_encode("<|assistant|><think>"))
+    assert count(whole[:-1]) is None
+    assert count(whole, add_generation_prompt=False) == 0
+
+
+def test_the_stop_tokens_of_a_sample():
+    assert count_stop_tokens("stop", None, [5, 2]) == 1  # EOS
+    assert count_stop_tokens("stop", 2, [5, 2]) == 1  # a stop-token id
+    assert count_stop_tokens("length", None, [5, 6]) == 0
+    assert count_stop_tokens("stop", "</done>", [5, 6]) is None  # a stop string
+    assert count_stop_tokens("stop", "</done>", [5, 6], stop_string_tokens=2) == 2
+    assert count_stop_tokens("stop", 9, [5, 6]) is None
+    assert count_stop_tokens("stop", None, []) == 0

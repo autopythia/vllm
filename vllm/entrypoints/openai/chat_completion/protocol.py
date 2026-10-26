@@ -117,6 +117,10 @@ class ChatCompletionResponseChoice(OpenAIBaseModel):
     # not part of the OpenAI spec but is useful for tracing the tokens
     # in agent scenarios
     token_ids: list[int] | None = None
+    # With ``return_token_ids``: how many of ``token_ids`` end the sample as its
+    # stop (1 for EOS or a stop-token id, 0 for ``length``), None if unknown,
+    # as for a stop string.
+    num_stop_tokens: int | None = None
     # Per-token expert routing decisions, base64-encoded ``.npy`` bytes
     # (numpy serialization). Shape after decode:
     #   (num_tokens - 1, num_layers, num_experts_per_tok) dtype uint8/uint16/int32
@@ -142,6 +146,13 @@ class ChatCompletionResponse(OpenAIBaseModel):
     # vLLM-specific fields that are not in OpenAI spec
     prompt_logprobs: list[dict[int, Logprob] | None] | None = None
     prompt_token_ids: list[int] | None = None
+    # With ``return_token_ids``: where ``prompt_token_ids`` start in the whole
+    # prompt. A request that sent the previous tokens back (``prompt_token_ids``
+    # and ``token_ids``) gets only the ids after those kept of them; else 0.
+    prompt_token_ids_offset: int | None = None
+    # With ``return_token_ids``: how many of the prompt's last tokens are the
+    # chat template's generation prompt, None if unknown.
+    num_generation_prompt_tokens: int | None = None
     # Rendered prompt text from chat templating (only set when
     # ``return_prompt_text=True`` on the request).
     prompt_text: str | None = None
@@ -166,6 +177,8 @@ class ChatCompletionResponseStreamChoice(OpenAIBaseModel):
     stop_reason: int | str | None = None
     # not part of the OpenAI spec but for tracing the tokens
     token_ids: list[int] | None = None
+    # As in ChatCompletionResponseChoice, in the chunk with ``finish_reason``.
+    num_stop_tokens: int | None = None
 
 
 class ChatCompletionStreamResponse(OpenAIBaseModel):
@@ -180,6 +193,9 @@ class ChatCompletionStreamResponse(OpenAIBaseModel):
     system_fingerprint: str | None = None
     # not part of the OpenAI spec but for tracing the tokens
     prompt_token_ids: list[int] | None = None
+    # As in ChatCompletionResponse, in the first chunk.
+    prompt_token_ids_offset: int | None = None
+    num_generation_prompt_tokens: int | None = None
     # Rendered prompt text from chat templating (only set when
     # ``return_prompt_text=True`` on the request); only sent on the first chunk.
     prompt_text: str | None = None
@@ -428,6 +444,27 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "need to map generated text back to input tokens."
         ),
     )
+    prompt_token_ids: list[int] | None = Field(
+        default=None,
+        description=(
+            "The previous request's whole prompt, as its response returned it "
+            "(`prompt_token_ids` with `return_token_ids`), sent with `token_ids`: "
+            "together they stand for the messages through the newest assistant "
+            "message, which are then not rendered into the prompt or tokenized "
+            "again. The prompt is these ids, less a trailing stop token, then the "
+            "rest of the messages and the generation prompt, each part tokenized "
+            "on its own. The response's `prompt_token_ids` then start at "
+            "`prompt_token_ids_offset`, the ids kept of these."
+        ),
+    )
+    token_ids: list[int] | None = Field(
+        default=None,
+        description=(
+            "The newest assistant message's sampled ids, as the response that "
+            "sampled it returned them (`choices[0].token_ids`), its stop "
+            "included; sent with `prompt_token_ids`."
+        ),
+    )
     routed_experts_prompt_start: int = Field(
         default=0,
         ge=0,
@@ -581,6 +618,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     _grammar_from_parser: bool = PrivateAttr(default=False)
     """CAUTION: Should only be set by the parser-engine adapter's adjust_request."""
+
+    _token_ids_splice: Any = PrivateAttr(default=None)
+    """Set by ``OnlineRenderer.preprocess_chat``: ``(offset, generation)``, where
+    the response's ``prompt_token_ids`` start and the generation prompt's
+    token count, for ``return_token_ids``."""
 
     def resolve_reasoning_ended(
         self, parser: "Parser | None", prompt_token_ids: list[int]
@@ -1011,6 +1053,45 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 "Cannot set both `continue_final_message` and "
                 "`add_generation_prompt` to True.",
             )
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_previous_token_ids(cls, data):
+        """``prompt_token_ids`` and ``token_ids`` come together, and only where
+        the messages through the newest assistant message aren't needed as
+        text: not with ``echo``, ``continue_final_message``, non-text content,
+        or ``kv_transfer_params['prompt_token_ids']``."""
+        if not isinstance(data, dict):
+            return data
+        sent = [
+            name
+            for name in ("prompt_token_ids", "token_ids")
+            if data.get(name) is not None
+        ]
+        if not sent:
+            return data
+        if len(sent) == 1:
+            raise VLLMValidationError(
+                "`prompt_token_ids` and `token_ids` are sent together.",
+                parameter=sent[0],
+            )
+        kv_transfer_params = data.get("kv_transfer_params")
+        for refused, present in (
+            ("echo", data.get("echo")),
+            ("continue_final_message", data.get("continue_final_message")),
+            ("non-text content", has_non_text_content(data.get("messages"))),
+            (
+                "kv_transfer_params['prompt_token_ids']",
+                isinstance(kv_transfer_params, dict)
+                and kv_transfer_params.get("prompt_token_ids") is not None,
+            ),
+        ):
+            if present:
+                raise VLLMValidationError(
+                    f"`prompt_token_ids` and `token_ids` can't be sent with {refused}.",
+                    parameter="prompt_token_ids",
+                )
         return data
 
     @model_validator(mode="before")
