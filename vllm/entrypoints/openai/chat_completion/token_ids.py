@@ -267,6 +267,19 @@ async def count_generation_prompt(
     return len(tail_ids) if _ends_with(prompt_token_ids, tail_ids) else None
 
 
+def prompt_logprobs_offset(num_prompt_tokens: int, num_entries: int) -> int | None:
+    """``prompt_logprobs_offset``: the prompt position of a response's first
+    ``prompt_logprobs`` entry, where the last prefill of the prompt began.
+
+    The list is a null for that position, then a row for each later position
+    that the prefill scored (Model Runner V2 emits a chunked prefill's rows
+    once, after its last chunk), so a cache hit at h makes it h entries
+    shorter than the prompt. More entries than positions leave it unknown.
+    """
+    offset = num_prompt_tokens - num_entries
+    return offset if 0 <= offset < max(num_prompt_tokens, 1) else None
+
+
 def count_stop_tokens(
     finish_reason: str | None,
     stop_reason: int | str | None,

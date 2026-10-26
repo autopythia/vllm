@@ -37,7 +37,10 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionStreamResponse,
     ChatMessage,
 )
-from vllm.entrypoints.openai.chat_completion.token_ids import count_stop_tokens
+from vllm.entrypoints.openai.chat_completion.token_ids import (
+    count_stop_tokens,
+    prompt_logprobs_offset,
+)
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import (
     CompletionTokenUsageInfo,
@@ -1223,8 +1226,24 @@ class OpenAIServingChat(GenerateBaseServing):
         # ``final_res.prompt`` is the rendered chat-templated prompt text
         prompt_text = final_res.prompt if request.return_prompt_text else None
 
-        # Where the returned prompt ids start, and the generation prompt's tokens.
+        # Token traces: where the returned prompt ids and prompt logprobs start,
+        # the generation prompt's tokens, and what the logprobs are.
         offset, generation = _token_ids_splice(request)
+        asks_logprobs = bool(request.logprobs) or final_res.prompt_logprobs is not None
+        # A cache hit makes the list shorter than the prompt by the hit.
+        logprobs_offset = (
+            None
+            if final_res.prompt_logprobs is None
+            else prompt_logprobs_offset(
+                len(final_res.prompt_token_ids), len(final_res.prompt_logprobs)
+            )
+        )
+        # Counted with stats logging on (the default), in RequestStateStats.
+        num_preemptions = (
+            getattr(final_res.metrics, "num_preemptions", None)
+            if request.return_token_ids or asks_logprobs
+            else None
+        )
 
         response = ChatCompletionResponse(
             id=request_id,
@@ -1234,6 +1253,7 @@ class OpenAIServingChat(GenerateBaseServing):
             usage=usage,
             system_fingerprint=self.system_fingerprint,
             prompt_logprobs=clamp_prompt_logprobs(final_res.prompt_logprobs),
+            prompt_logprobs_offset=logprobs_offset,
             prompt_token_ids=(
                 final_res.prompt_token_ids[offset:]
                 if request.return_token_ids
@@ -1241,6 +1261,8 @@ class OpenAIServingChat(GenerateBaseServing):
             ),
             prompt_token_ids_offset=offset if request.return_token_ids else None,
             num_generation_prompt_tokens=generation,
+            num_preemptions=num_preemptions,
+            logprobs_mode=self.model_config.logprobs_mode if asks_logprobs else None,
             prompt_text=prompt_text,
             kv_transfer_params=final_res.kv_transfer_params,
             ec_transfer_params=final_res.ec_transfer_params,

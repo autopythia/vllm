@@ -145,6 +145,11 @@ class ChatCompletionResponse(OpenAIBaseModel):
 
     # vLLM-specific fields that are not in OpenAI spec
     prompt_logprobs: list[dict[int, Logprob] | None] | None = None
+    # Where ``prompt_logprobs`` start: the prompt position of their first
+    # entry, null like position 0's, where the last prefill of the prompt
+    # began. 0 unless the request read the prefix cache
+    # (``skip_reading_prefix_cache: false``).
+    prompt_logprobs_offset: int | None = None
     prompt_token_ids: list[int] | None = None
     # With ``return_token_ids``: where ``prompt_token_ids`` start in the whole
     # prompt. A request that sent the previous tokens back (``prompt_token_ids``
@@ -153,6 +158,11 @@ class ChatCompletionResponse(OpenAIBaseModel):
     # With ``return_token_ids``: how many of the prompt's last tokens are the
     # chat template's generation prompt, None if unknown.
     num_generation_prompt_tokens: int | None = None
+    # With logprobs or ``return_token_ids``: how often the engine preempted the
+    # request, if it counts them (stats logging on), and the server's
+    # ``--logprobs-mode``, which says what log probs are.
+    num_preemptions: int | None = None
+    logprobs_mode: str | None = None
     # Rendered prompt text from chat templating (only set when
     # ``return_prompt_text=True`` on the request).
     prompt_text: str | None = None
@@ -463,6 +473,15 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "The newest assistant message's sampled ids, as the response that "
             "sampled it returned them (`choices[0].token_ids`), its stop "
             "included; sent with `prompt_token_ids`."
+        ),
+    )
+    skip_reading_prefix_cache: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the request reads no prefix cache. By default it reads none "
+            "when it asks for `prompt_logprobs`; false makes it read the cache "
+            "anyway, and its prompt logprobs then start at the response's "
+            "`prompt_logprobs_offset`, where its prefill began."
         ),
     )
     routed_experts_prompt_start: int = Field(
@@ -808,6 +827,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             skip_clone=True,  # Created fresh per request, safe to skip clone
             repetition_detection=self.repetition_detection,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            skip_reading_prefix_cache=self.skip_reading_prefix_cache,
         )
 
     @model_validator(mode="before")
