@@ -641,9 +641,19 @@ def sparse_attn_indexer_kpool(
         # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
         # MXFP4 (head_dim/2 bytes packed + head_dim/MXFP4_BLOCK_SIZE ue8m0
         # scales) based on use_fp4_cache.
+        use_dsel_prefill = (
+            os.environ.get("VLLM_EXP_INDEXER_DEEPSELECT_PREFILL", "0") == "1"
+            and envs.VLLM_SPARSE_INDEXER_DETERMINISTIC_TOPK
+            and dcp_world_size <= 1
+        )
+        ws_total_seq_lens = (
+            ((total_seq_lens + 255) // 256) * 256
+            if (use_dsel_prefill and total_seq_lens > 0)
+            else total_seq_lens
+        )
         workspace_manager = current_workspace_manager()
         values_spec, scales_spec = _gather_workspace_shapes(
-            total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
+            ws_total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
         )
         k_quant_full, k_scale_full = workspace_manager.get_simultaneous(
             values_spec,
@@ -652,17 +662,28 @@ def sparse_attn_indexer_kpool(
         for chunk in prefill_metadata.chunks if not short_prefill else ():
             # Under DCP this rank only gathers the pools it owns.
             assert chunk.local_cu_seq_lens is not None
-            k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
-            k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
+            k_len_raw = chunk.max_local_total_seq_lens
+            k_quant_gather = k_quant_full[:k_len_raw]
+            k_scale_gather = k_scale_full[:k_len_raw]
 
             if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
                 ops.cp_gather_indexer_k_quant_cache(
                     kv_cache,
-                    k_quant,
-                    k_scale,
+                    k_quant_gather,
+                    k_scale_gather,
                     chunk.block_table,
                     chunk.local_cu_seq_lens,
                 )
+
+            if use_dsel_prefill and chunk.num_reqs == 1 and k_len_raw > 0:
+                k_len_aln = ((k_len_raw + 255) // 256) * 256
+                if k_len_aln > chunk.local_total_seq_lens:
+                    k_scale_full[chunk.local_total_seq_lens : k_len_aln].zero_()
+                k_quant = k_quant_full[:k_len_aln]
+                k_scale = k_scale_full[:k_len_aln]
+            else:
+                k_quant = k_quant_gather
+                k_scale = k_scale_gather
 
             row_start, row_end = chunk.token_start, chunk.token_end
             cu_seqlen_ks, cu_seqlen_ke = chunk.cu_seqlen_ks, chunk.cu_seqlen_ke
@@ -714,6 +735,18 @@ def sparse_attn_indexer_kpool(
             compacted = False
             if logits.shape[1] == 0:
                 topk_dst.fill_(-1)
+            elif (
+                use_dsel_prefill
+                and chunk.num_reqs == 1
+                and select_k == 512
+                and deepselect_topk_(
+                    logits, cu_seqlen_ke, topk_dst, select_k, chunk.local_total_seq_lens
+                )
+            ):
+                logger.info_once(
+                    "Indexer prefill top-k: DeepSelect (VLLM_EXP_INDEXER_DEEPSELECT_PREFILL=1)"
+                )
+                compacted = True
             elif (
                 envs.VLLM_SPARSE_INDEXER_DETERMINISTIC_TOPK
                 and not _fast_deterministic_topk()
