@@ -24,6 +24,9 @@ class AllocationData:
     tag: str
     cpu_backup_tensor: torch.Tensor | None = None
     is_asleep: bool = False
+    # Experiment (VLLM_EXP_SLEEP_HOST_BACKUP=keep): per-chunk GPU checksums of
+    # the last weights copy in cpu_backup_tensor; see cumem._chunk_sums.
+    backup_sums: torch.Tensor | None = None
 
 
 def discardable_allocations(

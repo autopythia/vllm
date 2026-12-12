@@ -12,7 +12,10 @@ import atexit
 import ctypes
 import gc
 import mmap
-from collections.abc import Collection, Generator
+import os
+import threading
+import time
+from collections.abc import Collection, Generator, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -58,6 +61,72 @@ except ModuleNotFoundError:
     python_create_and_map = None
     python_unmap_and_release = None
     lib_name = None
+
+
+def _host_backup_mode() -> str | None:
+    """Experiment: VLLM_EXP_SLEEP_HOST_BACKUP=exact|keep."""
+    mode = os.environ.get("VLLM_EXP_SLEEP_HOST_BACKUP", "").strip().lower()
+    return mode if mode in ("exact", "keep") else None
+
+
+# A "keep" weight backup is reused for the parts of an allocation that have not
+# changed since it was made: one position-weighted int64 sum per _SUM_CHUNK
+# bytes, computed on the GPU at each sleep.
+_SUM_CHUNK = 1 << 20
+_SUM_SLAB = 32  # chunks per kernel launch (32 MiB of int64 products at a time)
+_SUM_WEIGHTS: dict[int, torch.Tensor] = {}
+
+
+class _DeviceBytes:
+    """A device address range as an int64 tensor, for ``torch.as_tensor``."""
+
+    def __init__(self, ptr: int, nbytes: int) -> None:
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes // 8,),
+            "typestr": "<i8",
+            "data": (ptr, False),
+            "version": 2,
+            "strides": None,
+        }
+
+
+def _chunk_sums(ptr: int, size: int) -> torch.Tensor:
+    """Position-weighted sums (int64, wrapping) of each _SUM_CHUNK bytes of a
+    device allocation, as a CPU tensor. Weighted so that values moved within a
+    chunk change its sum too."""
+    dev = torch.cuda.current_device()
+    words = _SUM_CHUNK // 8
+    w = _SUM_WEIGHTS.get(dev)
+    if w is None:
+        # Distinct odd weights: a change of any single word changes the sum.
+        w = torch.arange(1, words + 1, dtype=torch.int64, device=dev)
+        w = _SUM_WEIGHTS[dev] = w * 2654435761 | 1
+    n = size // 8
+    v = torch.as_tensor(_DeviceBytes(ptr, n * 8), device=torch.device("cuda", dev))
+    full = n // words
+    out = torch.empty(full + (1 if n % words else 0), dtype=torch.int64, device=dev)
+    for i in range(0, full, _SUM_SLAB):
+        j = min(i + _SUM_SLAB, full)
+        out[i:j] = (v[i * words : j * words].view(j - i, words) * w).sum(dim=1)
+    if n % words:
+        tail = v[full * words :]
+        out[full] = (tail * w[: tail.numel()]).sum()
+    return out.cpu()
+
+
+def _runs(indices: list[int]) -> Iterator[tuple[int, int]]:
+    """Consecutive runs of sorted indices, as (first, last)."""
+    start = prev = None
+    for i in indices:
+        if start is None:
+            start = prev = i
+        elif i == prev + 1:
+            prev = i
+        else:
+            yield start, prev
+            start = prev = i
+    if start is not None:
+        yield start, prev
 
 
 class CuMemAllocator:
@@ -127,6 +196,7 @@ class CuMemAllocator:
         # See discussions in https://github.com/vllm-project/vllm/pull/22724
         self.python_malloc_callback = self._python_malloc_callback
         self.python_free_callback = self._python_free_callback
+        self._prepare_thread: threading.Thread | None = None
 
     @staticmethod
     def _create_and_map(allocation_handle: HandleType) -> None:
@@ -199,6 +269,7 @@ class CuMemAllocator:
         the pluggable allocator wrappers alive while MemPool destructors run.
         This is safe to call more than once.
         """
+        self._join_prepare_thread()
         if not self.allocator_and_pools:
             return
 
@@ -219,6 +290,12 @@ class CuMemAllocator:
     def close(self) -> None:
         """Compatibility alias for deterministic pool release."""
         self.release_pools()
+
+    def _join_prepare_thread(self) -> None:
+        thread = getattr(self, "_prepare_thread", None)
+        if thread is not None:
+            thread.join()
+            self._prepare_thread = None
 
     def _python_malloc_callback(self, allocation_handle: HandleType) -> None:
         """Internal method to store the allocation data
@@ -244,6 +321,7 @@ class CuMemAllocator:
         if data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
+        data.backup_sums = None
         if data.is_asleep and current_platform.is_rocm():
             # On ROCm, sleep() already unmapped and released this allocation's
             # physical chunks and holds its virtual address as a placeholder
@@ -291,10 +369,15 @@ class CuMemAllocator:
 
         assert isinstance(offload_tags, tuple)
 
+        self._join_prepare_thread()
         total_bytes = 0
         backup_bytes = 0
+        reused_bytes = 0
+        recopied_bytes = 0
+        sum_seconds = 0.0
         has_policy_conflict = False
         discarded = discardable_allocations(self.allocator_and_pools, discardable)
+        host_backup_mode = _host_backup_mode()
 
         for ptr, data in self.pointer_to_data.items():
             offload = data.tag in offload_tags and ptr not in discarded
@@ -305,7 +388,12 @@ class CuMemAllocator:
             total_bytes += data.handle[1]
             if offload:
                 backup_bytes += data.handle[1]
-            self._put_to_sleep(ptr, data, offload)
+            reused, recopied, sum_s = self._put_to_sleep(
+                ptr, data, offload, host_backup_mode=host_backup_mode
+            )
+            reused_bytes += reused
+            recopied_bytes += recopied
+            sum_seconds += sum_s
 
         logger.info(
             "CuMemAllocator: sleep freed %.2f GiB memory in total, of which "
@@ -315,6 +403,16 @@ class CuMemAllocator:
             backup_bytes / 1024**3,
             (total_bytes - backup_bytes) / 1024**3,
         )
+        if host_backup_mode is not None:
+            logger.info(
+                "CuMemAllocator: host backup mode %r; %.2f GiB of weight backups "
+                "reused without copying, %.1f MiB copied again (changed since the "
+                "last sleep; checksums %.2f s).",
+                host_backup_mode,
+                reused_bytes / 1024**3,
+                recopied_bytes / 1024**2,
+                sum_seconds,
+            )
 
         if has_policy_conflict:
             logger.warning(
@@ -325,22 +423,64 @@ class CuMemAllocator:
         gc.collect()
         torch.accelerator.empty_cache()
 
-    def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
+    def _put_to_sleep(
+        self,
+        ptr: int,
+        data: AllocationData,
+        offload: bool,
+        *,
+        host_backup_mode: str | None = None,
+    ) -> tuple[int, int, float]:
+        reused_bytes = 0
+        recopied_bytes = 0
+        sum_seconds = 0.0
+        size_in_bytes = data.handle[1]
         if offload:
             if data.cpu_backup_tensor is None:
-                data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
+                data.cpu_backup_tensor = self._create_cpu_backup(size_in_bytes)
+                data.backup_sums = None
             cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            self._copy(ptr, cpu_ptr, data.handle[1])
+            if (
+                host_backup_mode == "keep"
+                and data.tag == "weights"
+                and size_in_bytes % 8 == 0
+                and size_in_bytes > 0
+            ):
+                # "keep": weights rarely change while serving, so reuse the
+                # copy made at an earlier sleep. The "weights" pool can still
+                # hold mutable state written during serving (or direct reloads):
+                # checksum each 1-MiB chunk on GPU and re-copy only what changed.
+                t_sum = time.perf_counter()
+                sums = _chunk_sums(ptr, size_in_bytes)
+                sum_seconds = time.perf_counter() - t_sum
+                old = data.backup_sums
+                if old is not None and old.shape == sums.shape:
+                    changed = (sums != old).nonzero().flatten().tolist()
+                    for lo, hi in _runs(changed):
+                        off = lo * _SUM_CHUNK
+                        n = min((hi + 1) * _SUM_CHUNK, size_in_bytes) - off
+                        self._copy(ptr + off, cpu_ptr + off, n)
+                        recopied_bytes += n
+                    reused_bytes = size_in_bytes - recopied_bytes
+                else:
+                    self._copy(ptr, cpu_ptr, size_in_bytes)
+                data.backup_sums = sums
+            else:
+                self._copy(ptr, cpu_ptr, size_in_bytes)
+                data.backup_sums = None
         elif data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
+            data.backup_sums = None
         try:
             self._unmap_and_release(data.handle)
         finally:
             data.is_asleep = True
+        return reused_bytes, recopied_bytes, sum_seconds
 
     def discard(self, tags: tuple[str, ...] | str) -> None:
         """Discard mapped allocations with the given tags without CPU backup."""
+        self._join_prepare_thread()
         if isinstance(tags, str):
             tags = (tags,)
 
@@ -382,6 +522,7 @@ class CuMemAllocator:
         """
         gc.collect()
         torch.accelerator.empty_cache()
+        host_backup_mode = _host_backup_mode()
 
         for ptr, data in self.pointer_to_data.items():
             if not data.is_asleep:
@@ -393,10 +534,48 @@ class CuMemAllocator:
                 if data.cpu_backup_tensor is not None:
                     cpu_ptr = data.cpu_backup_tensor.data_ptr()
                     self._copy(cpu_ptr, ptr, handle[1])
+                    if host_backup_mode == "exact":
+                        self._release_cpu_backup(data.cpu_backup_tensor)
+                        data.cpu_backup_tensor = None
+                        data.backup_sums = None
+                    elif host_backup_mode == "keep" and data.tag != "weights":
+                        data.backup_sums = None
                 elif current_platform.is_rocm():
                     # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
                     libcudart.cudaMemset(ptr, 0, handle[1])
                     torch.accelerator.synchronize()
+
+    def prepare_backup(self, tags: tuple[str, ...] = ("weights", "kv_cache")) -> int:
+        """Experiment (VLLM_EXP_SLEEP_HOST_BACKUP set): allocate and page-lock
+        the exact-size host backup buffers for the given tags in a background
+        thread so the first sleep only has to copy. Host work only; a later
+        sleep() waits for it. Returns the number of bytes being prepared."""
+        if _host_backup_mode() is None:
+            return 0
+        self._join_prepare_thread()
+        items = [
+            data
+            for data in self.pointer_to_data.values()
+            if data.tag in tags
+            and data.cpu_backup_tensor is None
+            and not data.is_asleep
+        ]
+        if not items:
+            return 0
+        device = torch.cuda.current_device()
+
+        def work() -> None:
+            # A new thread's current device is 0; allocating from there would
+            # create a CUDA context on GPU 0 in every worker (~550 MiB each).
+            torch.cuda.set_device(device)
+            for data in items:
+                if data.cpu_backup_tensor is None and not data.is_asleep:
+                    data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
+
+        thread = threading.Thread(target=work, name="cumem-host-backup", daemon=True)
+        thread.start()
+        self._prepare_thread = thread
+        return sum(data.handle[1] for data in items)
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
