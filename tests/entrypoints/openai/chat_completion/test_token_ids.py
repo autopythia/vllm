@@ -21,6 +21,7 @@ from vllm.entrypoints.openai.chat_completion.token_ids import (
     count_generation_prompt,
     count_generation_prompt_ids,
     count_stop_tokens,
+    prompt_logprobs_offset,
     splice,
     splice_token_ids,
 )
@@ -304,6 +305,16 @@ def test_the_stop_tokens_of_a_sample():
     assert count_stop_tokens("stop", "</done>", [5, 6], stop_string_tokens=2) == 2
     assert count_stop_tokens("stop", 9, [5, 6]) is None
     assert count_stop_tokens("stop", None, []) == 0
+
+
+def test_where_prompt_logprobs_start():
+    # 9,011 prompt tokens: a whole prefill, a cache hit at 5,632, one at the
+    # last token (only the null), and more entries than positions.
+    assert prompt_logprobs_offset(9011, 9011) == 0
+    assert prompt_logprobs_offset(9011, 9011 - 5632) == 5632
+    assert prompt_logprobs_offset(9011, 1) == 9010
+    assert prompt_logprobs_offset(9011, 9012) is None
+    assert prompt_logprobs_offset(9011, 0) is None
 
 
 # ── Token-ID-native renderer tests (Inkling 1 & Inkling 2) ────────────────
