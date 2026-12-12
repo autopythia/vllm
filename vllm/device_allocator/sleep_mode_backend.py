@@ -42,14 +42,20 @@ class SleepModeBackend(ABC):
     """
 
     @abstractmethod
-    def suspend(self, discardable: Collection[int] = ()) -> None:
+    def suspend(
+        self,
+        discardable: Collection[int] = (),
+        offload_kv_cache: bool = False,
+    ) -> None:
         """Free GPU state, so that `resume` restores it at the same addresses.
 
         `discardable` holds the storage addresses of the tensors the caller
         rewrites after `resume`, so they need no backup: the parameters not
         selected for preservation at level 2, nothing at level 1. A backend
-        doesn't need to know the level. KV cache and workspace scratch are never
-        restored.
+        doesn't need to know the level. Workspace scratch is never restored;
+        the KV cache is backed up to host RAM when `offload_kv_cache` is true
+        so its contents (and the prefix cache that indexes them) survive the
+        sleep, and discarded otherwise.
         """
         raise NotImplementedError
 
@@ -93,8 +99,15 @@ class CuMemBackend(SleepModeBackend):
 
         return get_mem_allocator_instance()
 
-    def suspend(self, discardable: Collection[int] = ()) -> None:
-        self._get_allocator().sleep(("weights", "runtime", "cudagraph"), discardable)
+    def suspend(
+        self,
+        discardable: Collection[int] = (),
+        offload_kv_cache: bool = False,
+    ) -> None:
+        offload_tags: tuple[str, ...] = ("weights", "runtime", "cudagraph")
+        if offload_kv_cache:
+            offload_tags = (*offload_tags, "kv_cache")
+        self._get_allocator().sleep(offload_tags, discardable)
 
     def resume(self, tags: list[str] | None = None) -> None:
         self._get_allocator().wake_up(tags)

@@ -29,10 +29,19 @@ async def sleep(
     level: Annotated[int, Query(ge=0, le=2)] = 1,
     mode: Annotated[PauseMode, Query()] = "abort",
     reset_connector: Annotated[bool, Query()] = True,
+    offload_kv_cache: Annotated[bool, Query()] = False,
 ) -> JSONResponse:
     with sleep_mode_operation_metrics().record("sleep"):
-        await engine_client(raw_request).sleep(level, mode, reset_connector)
-    return JSONResponse(content={"status": "sleeping", "level": level})
+        await engine_client(raw_request).sleep(
+            level, mode, reset_connector, offload_kv_cache
+        )
+    return JSONResponse(
+        content={
+            "status": "sleeping",
+            "level": level,
+            "offload_kv_cache": offload_kv_cache,
+        }
+    )
 
 
 @router.post("/release_kv_cache_memory")

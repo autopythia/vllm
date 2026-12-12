@@ -862,7 +862,11 @@ class LLM(
         )
 
     def sleep(
-        self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
+        self,
+        level: int = 1,
+        mode: PauseMode = "abort",
+        reset_connector: bool = True,
+        offload_kv_cache: bool = False,
     ):
         """Put the engine to sleep. The engine should not process any requests.
         The caller should guarantee that no requests are being processed
@@ -888,9 +892,17 @@ class LLM(
             reset_connector: Also reset the KV connector's cache, such as
                 blocks offloaded to CPU. Set `False` only if the weights do
                 not change before `wake_up`. Ignored at level 0.
+            offload_kv_cache: Level 1+: back the KV cache up to CPU memory
+                instead of discarding it. Cached prefixes survive the sleep, and
+                requests kept with mode "keep" continue without recompute.
 
         """
-        self.llm_engine.sleep(level=level, mode=mode, reset_connector=reset_connector)
+        self.llm_engine.sleep(
+            level=level,
+            mode=mode,
+            reset_connector=reset_connector,
+            offload_kv_cache=offload_kv_cache,
+        )
 
     def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         """Release the GPU physical memory backing the KV cache.

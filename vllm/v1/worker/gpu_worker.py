@@ -362,7 +362,7 @@ class Worker(WorkerBase):
             )
         return set(storage.values()) - preserved
 
-    def sleep(self, level: int = 1) -> None:
+    def sleep(self, level: int = 1, offload_kv_cache: bool = False) -> None:
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -381,8 +381,14 @@ class Worker(WorkerBase):
         # reservation so views and graphs stay valid.
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
         if extensible_kv_cache is not None:
+            if offload_kv_cache:
+                raise ValueError(
+                    "offload_kv_cache is not supported with extensible_kv_cache"
+                )
             extensible_kv_cache.release_physical()
-        self.sleep_mode_backend.suspend(discardable)
+        self.sleep_mode_backend.suspend(
+            discardable, offload_kv_cache=offload_kv_cache
+        )
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
 

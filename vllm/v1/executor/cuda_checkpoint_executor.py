@@ -237,7 +237,7 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             callback()
 
     @_serialized
-    def sleep(self, level=1):
+    def sleep(self, level=1, offload_kv_cache=False):
         if self.is_failed:
             raise RuntimeError("CUDA checkpoint executor failed")
         if level != 1:
@@ -256,7 +256,7 @@ class CUDACheckpointExecutor(MultiprocExecutor):
                 self.collective_rpc(
                     _validate_nccl_checkpoint, args=(False,), timeout=30
                 )
-            super().sleep(level)
+            super().sleep(level, offload_kv_cache=offload_kv_cache)
             if self._use_nccl_suspend:
                 self.collective_rpc(_validate_nccl_checkpoint, args=(True,), timeout=30)
             if self._checkpoint_flashinfer:
