@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import itertools
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
@@ -293,6 +294,12 @@ class CudaGraphManager:
             )
         else:
             decode_query_lens = [self.decode_query_len]
+        if (
+            os.environ.get("VLLM_EXP_KDA_DECODE_CHECKPOINT", "0") == "1"
+            and os.environ.get("VLLM_EXP_KDA_DECODE_CHECKPOINT_MTP", "1") == "1"
+            and self.decode_query_len > 1
+        ):
+            decode_query_lens = sorted(set(decode_query_lens) | {1, 2})
 
         capture_varlen_decode = (
             separate_decode_routine and bool(decode_mode) and self.varlen_decode

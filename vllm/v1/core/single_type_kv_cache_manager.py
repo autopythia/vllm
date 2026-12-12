@@ -150,6 +150,10 @@ class SingleTypeKVCacheManager(ABC):
         # append-only block. Without speculative decoding only: a speculative
         # step's state is at its last accepted token, not at the boundary.
         self.decode_checkpoint = os.environ.get("VLLM_EXP_KDA_DECODE_CHECKPOINT", "0") == "1"
+        self.decode_checkpoint_mtp = (
+            self.decode_checkpoint
+            and os.environ.get("VLLM_EXP_KDA_DECODE_CHECKPOINT_MTP", "1") == "1"
+        )
         # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
         # managers (full attention, mamba "align"); harmlessly empty elsewhere.
         self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
@@ -856,7 +860,10 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         self._cache_partial_tail_block(request, num_tokens)
         if (
             self.decode_checkpoint
-            and not self.use_eagle
+            and (
+                not self.use_eagle
+                or (self.decode_checkpoint_mtp and not request.spec_token_ids)
+            )
             and request.num_prompt_tokens < num_tokens
             and num_tokens % hash_block_size == 0
             and num_tokens % self.block_size != 0
@@ -1482,7 +1489,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # snapshots a decode-boundary state, and each request's latest
             # snapshot, the only one kept (older ones are evicted from the cache).
             self._decode_ckpt_reqs: set[str] = set()
-            self._decode_ckpt_blocks: dict[str, KVCacheBlock] = {}
+            self._decode_ckpt_blocks: dict[str, list[KVCacheBlock]] = {}
 
     @classmethod
     def find_longest_cache_hit(
@@ -1931,13 +1938,17 @@ class MambaManager(SingleTypeKVCacheManager):
                             # copy, so defer same-step hits on it.
                             self.cached_blocks_this_step.add(cow_block.block_hash)
                         if request_id in self._decode_ckpt_reqs:
-                            # Keep one decode snapshot per request: a later turn
-                            # resumes at the latest boundary of the answer.
+                            # Keep the latest decode snapshot (or latest 2 under
+                            # MTP/EAGLE so the 1-unit block drop hits prev2!).
                             self._decode_ckpt_reqs.discard(request_id)
-                            prev = self._decode_ckpt_blocks.get(request_id)
-                            if prev is not None and prev is not cow_block:
-                                self.block_pool._maybe_evict_cached_block(prev)
-                            self._decode_ckpt_blocks[request_id] = cow_block
+                            hist = self._decode_ckpt_blocks.setdefault(request_id, [])
+                            if not hist or hist[-1] is not cow_block:
+                                hist.append(cow_block)
+                            keep = 2 if self.num_speculative_blocks > 0 else 1
+                            while len(hist) > keep:
+                                old_blk = hist.pop(0)
+                                if old_blk is not cow_block:
+                                    self.block_pool._maybe_evict_cached_block(old_blk)
                     else:
                         self._apply_cow(request_id, block_idx, source_block, cow_block)
                         returned_blocks = [cow_block] + returned_blocks
@@ -2125,7 +2136,10 @@ class MambaManager(SingleTypeKVCacheManager):
         # state at exactly ``num_tokens``, and the next step's CoW keeps it.
         is_decode_checkpoint = (
             self.decode_checkpoint
-            and self.num_speculative_blocks == 0
+            and (
+                self.num_speculative_blocks == 0
+                or (self.decode_checkpoint_mtp and not request.spec_token_ids)
+            )
             and request.num_prompt_tokens < num_tokens
             and num_tokens % self.block_size != 0
         )

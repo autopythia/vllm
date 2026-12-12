@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -407,6 +408,20 @@ class Scheduler(SchedulerInterface):
             self.mamba_partial_cache_hit
             and self.kv_cache_manager.mamba_shared_prefix_checkpoint
         )
+        # Experiment (VLLM_EXP_KDA_DECODE_CHECKPOINT=1): align MTP decode steps
+        # onto hash_block_size boundaries with 0 draft tokens so Mamba align +
+        # FullAttention can snapshot exact decode-time prefix-cache checkpoints.
+        self.kda_decode_checkpoint_mtp = (
+            os.environ.get("VLLM_EXP_KDA_DECODE_CHECKPOINT", "0") == "1"
+            and os.environ.get("VLLM_EXP_KDA_DECODE_CHECKPOINT_MTP", "1") == "1"
+            and self.num_spec_tokens > 0
+            and self.mamba_partial_cache_hit
+        )
+        if self.kda_decode_checkpoint_mtp:
+            logger.info(
+                "KDA decode checkpoints under MTP enabled (unit=%d, VLLM_EXP_KDA_DECODE_CHECKPOINT=1).",
+                self.hash_block_size,
+            )
 
         # Counts of non-empty steps scheduled / processed. update_from_output
         # is called once per scheduled step in FIFO order, so these stay in sync.
@@ -725,6 +740,51 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
+
+            # E7c: Land decode steps cleanly (0 draft tokens) on hash_block_size
+            # boundaries so Mamba align + FullAttention can snapshot exact
+            # decode-time prefix-cache checkpoints under MTP/EAGLE.
+            if (
+                self.kda_decode_checkpoint_mtp
+                and request.num_computed_tokens >= request.num_prompt_tokens
+                and request.spec_token_ids
+            ):
+                u = self.hash_block_size
+                if request.num_output_placeholders > 0:
+                    # Async scheduling: drain the in-flight step once we are
+                    # within one step of a hash boundary so num_computed_tokens
+                    # is exact before landing on the boundary with 0 drafts.
+                    c_mat = (
+                        request.num_computed_tokens
+                        - request.num_output_placeholders
+                    )
+                    next_b = (c_mat // u + 1) * u
+                    if (
+                        request.num_computed_tokens
+                        + 1
+                        + len(request.spec_token_ids)
+                        >= next_b
+                    ):
+                        stagger = getattr(self, "decode_stagger", 1)
+                        if len(self.running) > 1 and stagger > 1:
+                            request.next_decode_eligible_step = (
+                                self.current_step + stagger
+                            )
+                        req_index += 1
+                        continue
+                elif request.num_tokens == request.num_computed_tokens + 1:
+                    rem = u - (request.num_computed_tokens % u)
+                    if rem == 1:
+                        request.spec_token_ids = []
+                        num_new_tokens = 1
+                    elif rem <= 1 + len(request.spec_token_ids):
+                        max_drafts = rem - 2
+                        request.spec_token_ids = request.spec_token_ids[
+                            :max_drafts
+                        ]
+                        num_new_tokens = min(
+                            num_new_tokens, 1 + len(request.spec_token_ids)
+                        )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
