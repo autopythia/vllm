@@ -42,6 +42,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionStreamResponse,
     ChatMessage,
 )
+from vllm.entrypoints.openai.chat_completion.token_ids import count_stop_tokens
 from vllm.entrypoints.openai.chat_completion.stream_processor import (
     ChatStreamProcessor,
 )
@@ -77,6 +78,14 @@ from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
 
 logger = init_logger(__name__)
+
+
+def _token_ids_splice(request: ChatCompletionRequest) -> tuple[int, int | None]:
+    """Where a response's ``prompt_token_ids`` start (the ids kept of those the
+    request sent back, else 0) and the generation prompt's tokens, which
+    ``OnlineRenderer.preprocess_chat`` recorded for ``return_token_ids``."""
+    splice = request._token_ids_splice if request.return_token_ids else None
+    return splice if splice is not None else (0, None)
 
 
 def _get_mm_token_counts(engine_input: EngineInput) -> dict[str, int]:
@@ -621,7 +630,9 @@ class OpenAIServingChat(GenerateBaseServing):
                             finish_reason=None,
                         )
 
-                        # return prompt_token_ids at the first chunk ever
+                        # return prompt_token_ids at the first chunk ever, from
+                        # where the ids that the request sent back end
+                        offset, generation = _token_ids_splice(request)
                         chunk = ChatCompletionStreamResponse(
                             id=request_id,
                             object=chunk_object_type,
@@ -629,10 +640,15 @@ class OpenAIServingChat(GenerateBaseServing):
                             choices=[choice_data],
                             model=model_name,
                             prompt_token_ids=(
-                                res.prompt_token_ids
+                                res.prompt_token_ids[offset:]
                                 if request.return_token_ids
+                                and res.prompt_token_ids is not None
                                 else None
                             ),
+                            prompt_token_ids_offset=(
+                                offset if request.return_token_ids else None
+                            ),
+                            num_generation_prompt_tokens=generation,
                             prompt_text=prompt_text,
                         )
 
@@ -830,6 +846,16 @@ class OpenAIServingChat(GenerateBaseServing):
                             stop_reason=output.stop_reason,
                             token_ids=(
                                 as_list(output.token_ids) if include_token_ids else None
+                            ),
+                            # The stop ends the last delta's ids.
+                            num_stop_tokens=(
+                                count_stop_tokens(
+                                    output.finish_reason,
+                                    output.stop_reason,
+                                    as_list(output.token_ids),
+                                )
+                                if include_token_ids
+                                else None
                             ),
                             weight_versions=(
                                 output.weight_versions
@@ -1099,6 +1125,15 @@ class OpenAIServingChat(GenerateBaseServing):
                     if request.return_token_ids and not suppress_metadata
                     else None
                 ),
+                num_stop_tokens=(
+                    count_stop_tokens(
+                        output.finish_reason,
+                        output.stop_reason,
+                        as_list(output.token_ids),
+                    )
+                    if request.return_token_ids and not suppress_metadata
+                    else None
+                ),
                 routed_experts=routed_experts_b64,
                 weight_versions=(
                     output.weight_versions if request.return_weight_versions else None
@@ -1157,6 +1192,9 @@ class OpenAIServingChat(GenerateBaseServing):
         # ``final_res.prompt`` is the rendered chat-templated prompt text
         prompt_text = final_res.prompt if request.return_prompt_text else None
 
+        # Where the returned prompt ids start, and the generation prompt's tokens.
+        offset, generation = _token_ids_splice(request)
+
         response = ChatCompletionResponse(
             id=request_id,
             created=created_time,
@@ -1166,8 +1204,12 @@ class OpenAIServingChat(GenerateBaseServing):
             system_fingerprint=self.system_fingerprint,
             prompt_logprobs=clamp_prompt_logprobs(final_res.prompt_logprobs),
             prompt_token_ids=(
-                final_res.prompt_token_ids if request.return_token_ids else None
+                final_res.prompt_token_ids[offset:]
+                if request.return_token_ids
+                else None
             ),
+            prompt_token_ids_offset=offset if request.return_token_ids else None,
+            num_generation_prompt_tokens=generation,
             prompt_text=prompt_text,
             kv_transfer_params=final_res.kv_transfer_params,
             ec_transfer_params=final_res.ec_transfer_params,

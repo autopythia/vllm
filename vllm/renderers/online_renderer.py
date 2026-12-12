@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -12,6 +12,7 @@ from openai_harmony import Message as OpenAIMessage
 from openai_harmony import ToolNamespaceConfig
 
 from vllm.config import ModelConfig
+from vllm.entrypoints.openai.chat_completion import token_ids as previous_tokens
 from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
@@ -224,6 +225,9 @@ class OnlineRenderer:
         self.log_error_stack = log_error_stack
         self.supports_browsing = False
         self.supports_code_interpreter = False
+        # EOS token IDs (renderer's, tokenizer's, model config's and generation
+        # config's), for prompt_token_ids; read once, when needed.
+        self._eos_token_ids: frozenset[int] | None = None
 
     def warmup(self) -> None:
         self.renderer.warmup(
@@ -337,6 +341,11 @@ class OnlineRenderer:
             )
         else:
             # For GPT-OSS.
+            if request.prompt_token_ids is not None:
+                return self.create_error_response(
+                    "`prompt_token_ids` and `token_ids` need a chat template or "
+                    "native renderer; this model renders Harmony messages."
+                )
             self.adjust_harmony_request(request)
             should_include_tools = tool_dicts is not None
             conversation, engine_inputs = self._make_request_with_harmony(
@@ -896,8 +905,21 @@ class OnlineRenderer:
             default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 
-        reuse_ids = _reused_prompt_token_ids(request, renderer, messages)
-        if reuse_ids:
+        sends_previous = (
+            isinstance(request, ChatCompletionRequest)
+            and request.prompt_token_ids is not None
+        )
+        reuse_ids = None if sends_previous else _reused_prompt_token_ids(
+            request, renderer, messages
+        )
+        if sends_previous:
+            # The previous tokens: the prompt starts with them as they are, and
+            # only the messages after them are rendered and tokenized.
+            conversation = []
+            engine_input = await self._splice_previous_tokens(
+                request, messages, chat_params, tok_params
+            )
+        elif reuse_ids:
             # Decode-side token reuse: feed the forwarded ids straight to the
             # engine, skipping templating and tokenization. ``messages`` are not
             # tokenized, so conversation is empty. The adjust_request tail below
@@ -918,6 +940,39 @@ class OnlineRenderer:
                 },
                 skip_mm_cache=skip_mm_cache,
             )
+            if (
+                isinstance(request, ChatCompletionRequest)
+                and request.return_token_ids
+                and engine_input.get("prompt_token_ids") is not None
+            ):
+                # Informational: a template that can't render a lone message
+                # leaves the count unknown rather than fail the request.
+                add_gen = bool(
+                    chat_params.chat_template_kwargs.get("add_generation_prompt", True)
+                )
+                try:
+                    if self._uses_token_id_renderer():
+                        render_ids = self._id_renderer(chat_params)
+                        generation = await previous_tokens.count_generation_prompt_ids(
+                            engine_input["prompt_token_ids"],
+                            render_ids=render_ids,
+                            add_generation_prompt=add_gen,
+                        )
+                    else:
+                        render, tokenize = self._text_renderer(chat_params, tok_params)
+                        generation = await previous_tokens.count_generation_prompt(
+                            engine_input["prompt_token_ids"],
+                            render=render,
+                            tokenize=tokenize,
+                            add_generation_prompt=add_gen,
+                        )
+                except Exception:
+                    logger.debug(
+                        "num_generation_prompt_tokens unknown",
+                        exc_info=True,
+                    )
+                    generation = None
+                request._token_ids_splice = (0, generation)
 
         # tool parsing is done only if a tool_parser has been set and if
         # tool_choice is not "none" (if tool_choice is "none" but a tool_parser
@@ -964,3 +1019,152 @@ class OnlineRenderer:
                 request = request_parser.adjust_request(request=request)
 
         return conversation, [engine_input]
+
+    def _uses_token_id_renderer(self) -> bool:
+        """Whether this renderer emits ``prompt_token_ids`` directly rather
+        than a text prompt (e.g. ``InklingRenderer``)."""
+        from vllm.renderers.inkling import InklingRenderer
+
+        return isinstance(self.renderer, InklingRenderer)
+
+    def _id_renderer(self, chat_params: ChatParams) -> previous_tokens.RenderIds:
+        """Render messages directly to token IDs with the request's renderer,
+        tools and options, as ``token_ids.splice_token_ids`` takes them."""
+        renderer = self.renderer
+
+        async def render_ids(
+            messages: list[Any], add_generation_prompt: bool
+        ) -> list[int]:
+            kwargs = dict(
+                chat_params.chat_template_kwargs,
+                add_generation_prompt=add_generation_prompt,
+                continue_final_message=False,
+            )
+            _, prompt = await renderer.render_messages_async(
+                messages, replace(chat_params, chat_template_kwargs=kwargs)
+            )
+            ids = prompt.get("prompt_token_ids") if isinstance(prompt, dict) else None
+            if not isinstance(ids, list):
+                raise previous_tokens.TokenIdsError(
+                    "This model's chat renderer produced no token IDs, which "
+                    "`prompt_token_ids` and `token_ids` need."
+                )
+            return list(ids)
+
+        return render_ids
+
+    def _text_renderer(
+        self, chat_params: ChatParams, tok_params: TokenizeParams
+    ) -> tuple[previous_tokens.Render, previous_tokens.Tokenize]:
+        """Render messages to text with the request's template, tools and
+        options, and tokenize a text on its own, as ``token_ids.splice`` takes
+        them."""
+        renderer = self.renderer
+
+        async def render(messages: list[Any], add_generation_prompt: bool) -> str:
+            kwargs = dict(
+                chat_params.chat_template_kwargs,
+                add_generation_prompt=add_generation_prompt,
+                continue_final_message=False,
+                tokenize=False,
+            )
+            _, prompt = await renderer.render_messages_async(
+                messages, replace(chat_params, chat_template_kwargs=kwargs)
+            )
+            text = prompt.get("prompt") if isinstance(prompt, dict) else None
+            if not isinstance(text, str):
+                raise previous_tokens.TokenIdsError(
+                    "This model's chat template renders no text, which "
+                    "`prompt_token_ids` and `token_ids` need."
+                )
+            return text
+
+        # A part of a prompt: no special tokens added, nothing cut off.
+        part_params = replace(
+            tok_params,
+            truncate_prompt_tokens=None,
+            add_special_tokens=False,
+            needs_detokenization=False,
+            return_token_offsets=False,
+        )
+
+        async def tokenize(text: str) -> list[int]:
+            tokens = await renderer.tokenize_prompt_async({"prompt": text}, part_params)
+            return list(tokens["prompt_token_ids"])  # type: ignore[typeddict-item]
+
+        return render, tokenize
+
+    def _stop_token_ids(self, request: ChatCompletionRequest) -> frozenset[int]:
+        """The ids that end a sample: the request's stop-token ids, EOS, and the
+        generation config's EOS ids, as the engine's stop check takes them."""
+        if self._eos_token_ids is None:
+            ids: set[int] = set()
+            for candidate in (
+                self.renderer.get_eos_token_id(),
+                getattr(self.renderer.tokenizer, "eos_token_id", None),
+                getattr(self.model_config.hf_config, "eos_token_id", None),
+                (self.model_config.try_get_generation_config() or {}).get(
+                    "eos_token_id"
+                ),
+            ):
+                for value in (
+                    candidate if isinstance(candidate, (list, tuple)) else [candidate]
+                ):
+                    if isinstance(value, int) and not isinstance(value, bool):
+                        ids.add(value)
+            self._eos_token_ids = frozenset(ids)
+        return self._eos_token_ids | frozenset(request.stop_token_ids or ())
+
+    async def _splice_previous_tokens(
+        self,
+        request: ChatCompletionRequest,
+        messages: list[Any],
+        chat_params: ChatParams,
+        tok_params: TokenizeParams,
+    ) -> EngineInput:
+        """The engine input of a request that sends the previous tokens back
+        (``prompt_token_ids`` and ``token_ids``), built by ``token_ids.splice``
+        or ``token_ids.splice_token_ids``."""
+        renderer = self.renderer
+        if is_mistral_tokenizer(renderer.tokenizer) or (
+            self.model_config.enable_prompt_embeds
+        ):
+            raise VLLMValidationError(
+                "`prompt_token_ids` and `token_ids` need a chat template or "
+                "native token-ID renderer.",
+                parameter="prompt_token_ids",
+            )
+        assert request.prompt_token_ids is not None and request.token_ids is not None
+        for name in ("prompt_token_ids", "token_ids"):
+            renderer.validate_token_ids(getattr(request, name), parameter=name)
+        add_gen = bool(
+            chat_params.chat_template_kwargs.get("add_generation_prompt", True)
+        )
+        try:
+            if self._uses_token_id_renderer():
+                render_ids = self._id_renderer(chat_params)
+                spliced = await previous_tokens.splice_token_ids(
+                    messages,
+                    request.prompt_token_ids,
+                    request.token_ids,
+                    render_ids=render_ids,
+                    stop_token_ids=self._stop_token_ids(request),
+                    add_generation_prompt=add_gen,
+                )
+            else:
+                render, tokenize = self._text_renderer(chat_params, tok_params)
+                spliced = await previous_tokens.splice(
+                    messages,
+                    request.prompt_token_ids,
+                    request.token_ids,
+                    render=render,
+                    tokenize=tokenize,
+                    stop_token_ids=self._stop_token_ids(request),
+                    add_generation_prompt=add_gen,
+                )
+        except previous_tokens.TokenIdsError as exc:
+            raise VLLMValidationError(str(exc), parameter="prompt_token_ids") from None
+        request._token_ids_splice = (spliced.kept, spliced.num_generation_prompt_tokens)
+        return tokens_input(
+            spliced.prompt_token_ids, cache_salt=getattr(request, "cache_salt", None)
+        )
